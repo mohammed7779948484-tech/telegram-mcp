@@ -11,4 +11,6 @@ from telegram_mcp.tools.folders import *
 from telegram_mcp.tools.events import *
 from telegram_mcp.tools.custom_emoji import *
 
+from telegram_mcp.tools.bulk_leave import *
+
 __all__ = [name for name in globals() if not name.startswith("_")]
