@@ -1,5 +1,7 @@
 """Offline contract tests for the guarded bulk leave tool."""
+import asyncio
 import importlib.util
+from contextlib import nullcontext
 import pathlib
 import sys
 import types
@@ -14,6 +16,8 @@ modules["mcp.types"].ToolAnnotations = lambda **kwargs: kwargs
 rt = modules["telegram_mcp.runtime"]
 rt.mcp = types.SimpleNamespace(tool=lambda **kwargs: lambda f: f)
 rt.with_account = lambda **kwargs: lambda f: f
+rt.bulk_leave_scope = lambda account: nullcontext()
+rt.canonical_account_label = lambda account: account.strip().lower().replace('-', '_')
 categories = {}
 
 
@@ -49,6 +53,8 @@ def success(chat_id, account):
 
 class Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        bulk._ACTIVE_ACCOUNTS.clear()
+        bulk._TELEGRAM_COOLDOWNS.clear()
         bulk.leave_chat = AsyncMock(side_effect=success)
 
     async def test_preview_default(self):
@@ -205,3 +211,65 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             (None, "local_floodgate"),
         ):
             self.assertIsNone(bulk._retry_after_seconds(reply, source))
+
+
+    async def test_full_batch_delegates_to_guarded_leave(self):
+        ids = [A + i for i in range(120)]
+        r = await bulk.leave_chats_bulk(ids, account="default", dry_run=False)
+        self.assertEqual(r["status"], "completed")
+        self.assertEqual(r["left_ids"], ids)
+        self.assertEqual(bulk.leave_chat.await_count, 120)
+        self.assertEqual(bulk._ACTIVE_ACCOUNTS, set())
+
+    async def test_real_wait_prevents_immediate_reentry(self):
+        bulk.leave_chat.side_effect = ["FloodWait: Telegram requires waiting 60 seconds."]
+        r = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
+        self.assertEqual(r["status"], "rate_limited")
+        again = await bulk.leave_chats_bulk([A, B], account=" DEFAULT ", dry_run=False)
+        self.assertEqual(again["rate_limit_source"], "telegram_floodwait")
+        self.assertGreater(again["retry_after_seconds"], 0)
+        self.assertEqual(again["remaining_ids"], [A, B])
+        bulk.leave_chat.assert_awaited_once()
+        bulk._TELEGRAM_COOLDOWNS["default"] = bulk.monotonic() - 1
+        bulk.leave_chat.side_effect = success
+        resumed = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
+        self.assertEqual(resumed["left_ids"], [A, B])
+
+    async def test_concurrent_bulk_same_account_rejected(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold(chat_id, account):
+            entered.set()
+            await release.wait()
+            return success(chat_id, account)
+
+        bulk.leave_chat.side_effect = hold
+        first = asyncio.create_task(bulk.leave_chats_bulk([A], account="default", dry_run=False))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            second = await bulk.leave_chats_bulk([B], account=" DEFAULT ", dry_run=False)
+            self.assertEqual(second["status"], "busy")
+            self.assertEqual(second["remaining_ids"], [B])
+        finally:
+            release.set()
+            await first
+        self.assertEqual(bulk._ACTIVE_ACCOUNTS, set())
+
+    async def test_cancelled_batch_releases_account(self):
+        entered = asyncio.Event()
+
+        async def hold(chat_id, account):
+            entered.set()
+            await asyncio.Event().wait()
+
+        bulk.leave_chat.side_effect = hold
+        task = asyncio.create_task(bulk.leave_chats_bulk([A], account="default", dry_run=False))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(bulk._ACTIVE_ACCOUNTS, set())
+        bulk.leave_chat.side_effect = success
+        r = await bulk.leave_chats_bulk([A], account="default", dry_run=False)
+        self.assertEqual(r["status"], "completed")
