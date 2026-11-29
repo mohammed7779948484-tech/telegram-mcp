@@ -1,5 +1,6 @@
 """Behavioral tests for the floodgate integration in the tool runtime."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -399,3 +400,68 @@ async def test_result_quoting_flood_text_does_not_wedge_the_trial(monkeypatch):
     assert "FloodGate" not in second
     assert "stale bot reply" in second
     assert breaker.floods == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_leave_scope_is_account_task_and_operation_specific(monkeypatch):
+    gate = _FakeGate()
+    _install(monkeypatch, gate=gate)
+    monkeypatch.setitem(runtime.TOOL_CATEGORIES, "leave_chat", "channel_lifecycle")
+    monkeypatch.setitem(runtime.TOOL_CATEGORIES, "join_channel", "channel_lifecycle")
+
+    async def sibling():
+        return runtime._floodgate_defer("leave_chat", "aaa")
+
+    with runtime.bulk_leave_scope(" AAA "):
+        assert runtime._floodgate_defer("leave_chat", "aaa") is None
+        assert runtime._floodgate_defer("leave_chat", "bbb") is None
+        assert runtime._floodgate_defer("join_channel", "aaa") is None
+        assert await asyncio.create_task(sibling()) is None
+    assert runtime._floodgate_defer("leave_chat", "aaa") is None
+    assert gate.seen == [
+        ("aaa", "bulk_leave_lifecycle"),
+        ("bbb", "channel_lifecycle"),
+        ("aaa", "channel_lifecycle"),
+        ("aaa", "channel_lifecycle"),
+        ("aaa", "channel_lifecycle"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bulk_scope_resets_after_exception(monkeypatch):
+    monkeypatch.setitem(runtime.TOOL_CATEGORIES, "leave_chat", "channel_lifecycle")
+    with pytest.raises(RuntimeError):
+        with runtime.bulk_leave_scope("aaa"):
+            raise RuntimeError("test")
+    assert runtime._effective_floodgate_category("leave_chat", "aaa") == "channel_lifecycle"
+
+
+@pytest.mark.asyncio
+async def test_bulk_scope_does_not_skip_open_breaker(monkeypatch):
+    gate = _FakeGate()
+    breaker = _FakeBreaker(suspended={("leave_chat", "aaa")})
+    _install(monkeypatch, gate=gate, breaker=breaker)
+    with runtime.bulk_leave_scope("aaa"):
+        assert runtime._floodgate_defer("leave_chat", "aaa") == (300.0, True)
+    assert gate.seen == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_budget_is_bounded_and_independent(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_FLOODGATE", "1")
+    monkeypatch.setattr(runtime, "_floodgate_gate", None)
+    monkeypatch.setattr(runtime, "_floodgate_breaker", None)
+    monkeypatch.setitem(runtime.TOOL_CATEGORIES, "leave_chat", "channel_lifecycle")
+    gate, _ = runtime._floodgate()
+    for _ in range(3):
+        assert runtime._floodgate_defer("leave_chat", "aaa") is None
+    assert runtime._floodgate_defer("leave_chat", "aaa")[0] > 0
+    with runtime.bulk_leave_scope("aaa"):
+        for _ in range(120):
+            assert runtime._floodgate_defer("leave_chat", "aaa") is None
+        assert runtime._floodgate_defer("leave_chat", "aaa")[0] > 0
+    snapshot = gate.snapshot("aaa")["categories"]
+    assert snapshot["channel_lifecycle"]["used"] == 3
+    assert snapshot["bulk_leave_lifecycle"]["used"] == 120
+    assert snapshot["channel_lifecycle"]["max_calls"] == 3
+    assert runtime._floodgate_defer("leave_chat", "aaa")[0] > 0
