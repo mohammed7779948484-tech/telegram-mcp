@@ -933,6 +933,36 @@ _CURRENT_ACCOUNT: ContextVar[Optional[str]] = ContextVar("current_account", defa
 # FloodWait reply prefix.
 _FLOOD_SEEN: ContextVar[bool] = ContextVar("floodgate_flood_seen", default=False)
 
+# A bulk leave has its own bounded local budget, not an unrestricted RPC path.
+# Scope is account AND task specific so sibling requests (including child tasks)
+# retain their original category. The leave_chat breaker is still shared.
+_BULK_LEAVE_CATEGORY = "bulk_leave_lifecycle"
+_BULK_LEAVE_SPEC = RateLimitSpec(max_calls=120, window_sec=300.0)
+_BULK_LEAVE_SCOPE: ContextVar[Optional[tuple[str, asyncio.Task]]] = ContextVar(
+    "bulk_leave_scope", default=None
+)
+
+
+@contextmanager
+def bulk_leave_scope(account: str):
+    """Select the dedicated local budget for nested leave_chat in this task."""
+    token = _BULK_LEAVE_SCOPE.set(
+        (canonical_account_label(account), asyncio.current_task())
+    )
+    try:
+        yield
+    finally:
+        _BULK_LEAVE_SCOPE.reset(token)
+
+
+def _effective_floodgate_category(tool_name: str, label: str) -> str:
+    scope = _BULK_LEAVE_SCOPE.get()
+    if (tool_name == "leave_chat" and scope is not None
+            and scope == (label, asyncio.current_task())):
+        return _BULK_LEAVE_CATEGORY
+    return category_for_tool(tool_name)
+
+
 # Prefix of the reply log_and_format_error returns for a real FloodWaitError;
 # the wrapper uses it to tell flooded results from working ones.
 _FLOOD_WAIT_REPLY_PREFIX = "Rate limit exceeded (FloodWait)"
@@ -958,7 +988,10 @@ def _floodgate():
         # bucket at the calibrated 20/60s (auth.resolveUsername escalates to
         # 15-18h bans; see telegram_mcp/floodgate/rate_limiter.py).
         _floodgate_gate = TelegramRateLimitGate(
-            category_limits={"resolve_guard": RateLimitSpec(max_calls=20, window_sec=60.0)}
+            category_limits={
+                "resolve_guard": RateLimitSpec(max_calls=20, window_sec=60.0),
+                _BULK_LEAVE_CATEGORY: _BULK_LEAVE_SPEC,
+            }
         )
         _floodgate_breaker = FloodCircuitBreaker()
     return _floodgate_gate, _floodgate_breaker
@@ -981,7 +1014,7 @@ def _floodgate_defer(tool_name: str, account: Optional[str]) -> Optional[tuple[f
         # The breaker refuses first (no slots burned while suspended), then the
         # proactive window reserves the slot.
         breaker.check(tool_name, label)
-        wait = gate.try_acquire(label, category_for_tool(tool_name))
+        wait = gate.try_acquire(label, _effective_floodgate_category(tool_name, label))
         return (wait, False) if wait else None
     except TelegramOperationSuspendedError as exc:
         # Suspended by the breaker: the pair sits out its cooldown.

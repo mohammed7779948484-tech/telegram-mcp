@@ -1,11 +1,19 @@
 """Additive, guarded batch wrapper for the existing Telegram MCP leave_chat tool."""
 import re
 from decimal import Decimal, ROUND_CEILING
+from math import ceil
+from time import monotonic
 from typing import Optional, List
 
 from mcp.types import ToolAnnotations
-from telegram_mcp.runtime import mcp, with_account, flood_category
+from telegram_mcp.runtime import (
+    mcp, with_account, flood_category, bulk_leave_scope, canonical_account_label,
+)
 from telegram_mcp.tools.groups import leave_chat
+
+# Per-account state: no global gate mutation, parallel batches, or automatic retry.
+_ACTIVE_ACCOUNTS: set[str] = set()
+_TELEGRAM_COOLDOWNS: dict[str, float] = {}
 
 
 @mcp.tool(annotations=ToolAnnotations(
@@ -14,7 +22,7 @@ from telegram_mcp.tools.groups import leave_chat
 ))
 @with_account(readonly=False)
 # This is an orchestration call, not a Telegram lifecycle RPC. Each call to
-# leave_chat still passes its original channel_lifecycle gate and breaker.
+# leave_chat keeps its validation and breaker; the scoped local budget is separate.
 @flood_category("default")
 async def leave_chats_bulk(
     chat_ids: List[int], account: Optional[str] = None, dry_run: bool = True
@@ -22,8 +30,10 @@ async def leave_chats_bulk(
     """Preview or leave explicit channel IDs sequentially using the existing guarded tool.
 
     Defaults to preview. Preview validates the request, not membership or ownership.
-    The batch wrapper uses the default orchestration budget; each leave_chat
-    still reserves its own channel_lifecycle slot.
+    The batch wrapper uses the default orchestration budget. Nested leave_chat
+    uses a dedicated bounded local budget (120 operations per 300 seconds),
+    retains its original validation and circuit breaker, and stops on FloodWait.
+    Ordinary leave_chat calls retain their original category.
     Stops on the first non-success or exception, including FloodGate/FloodWait.
     Rate-limited results include retry_after_seconds when the duration is known.
     Local rounded waits are conservatively rounded up. Resume only after the
@@ -43,10 +53,33 @@ async def leave_chats_bulk(
         return {"status": "preview", "account": account, "count": len(ids),
                 "chat_ids": ids, "left_ids": [], "remaining_ids": ids,
                 "membership_verified": False}
+    label = canonical_account_label(account)
+    if label in _ACTIVE_ACCOUNTS:
+        return {"status": "busy", "left_ids": [], "remaining_ids": ids,
+                "reason": "Another bulk leave is active for this account.",
+                "membership_verified": False}
+    deadline = _TELEGRAM_COOLDOWNS.get(label)
+    if deadline is not None:
+        remaining = ceil(deadline - monotonic())
+        if remaining > 0:
+            return {"status": "rate_limited", "left_ids": [], "remaining_ids": ids,
+                    "reason": "Previous Telegram FloodWait cooldown is still active.",
+                    "rate_limit_source": "telegram_floodwait",
+                    "retry_after_seconds": remaining, "membership_verified": False}
+        _TELEGRAM_COOLDOWNS.pop(label, None)
+    _ACTIVE_ACCOUNTS.add(label)
+    try:
+        return await _execute_bulk_leave(ids, account, label)
+    finally:
+        _ACTIVE_ACCOUNTS.discard(label)
+
+
+async def _execute_bulk_leave(ids: List[int], account: str, label: str) -> dict:
     left = []
     for pos, chat_id in enumerate(ids):
         try:
-            reply = await leave_chat(chat_id=chat_id, account=account)
+            with bulk_leave_scope(account):
+                reply = await leave_chat(chat_id=chat_id, account=account)
         except Exception:
             return {"status": "stopped", "left_ids": left,
                     "remaining_ids": ids[pos:], "stopped_at": chat_id,
@@ -56,11 +89,14 @@ async def leave_chats_bulk(
                 and reply.endswith(f" (ID: {chat_id}).")):
             source = _rate_limit_source(reply)
             limited = source is not None
+            retry_after = _retry_after_seconds(reply, source)
+            if source == "telegram_floodwait" and retry_after is not None:
+                _TELEGRAM_COOLDOWNS[label] = monotonic() + retry_after
             return {"status": "rate_limited" if limited else "stopped",
                     "left_ids": left, "remaining_ids": ids[pos:], "stopped_at": chat_id,
                     "reason": reply if limited else "Non-success response; verify membership before resuming.",
                     "rate_limit_source": source,
-                    "retry_after_seconds": _retry_after_seconds(reply, source),
+                    "retry_after_seconds": retry_after,
                     "membership_verified": False}
         left.append(chat_id)
     return {"status": "completed", "left_ids": left, "remaining_ids": [],
