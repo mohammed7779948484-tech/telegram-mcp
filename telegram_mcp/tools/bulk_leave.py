@@ -1,4 +1,6 @@
 """Additive, guarded batch wrapper for the existing Telegram MCP leave_chat tool."""
+import re
+from decimal import Decimal, ROUND_CEILING
 from typing import Optional, List
 
 from mcp.types import ToolAnnotations
@@ -23,7 +25,9 @@ async def leave_chats_bulk(
     The batch wrapper uses the default orchestration budget; each leave_chat
     still reserves its own channel_lifecycle slot.
     Stops on the first non-success or exception, including FloodGate/FloodWait.
-    Resume only after the indicated cooldown with the returned remaining_ids.
+    Rate-limited results include retry_after_seconds when the duration is known.
+    Local rounded waits are conservatively rounded up. Resume only after the
+    indicated cooldown with the returned remaining_ids, after verifying membership.
     Never retry automatically, never unwrap leave_chat, never use direct Telegram RPC.
     Result statuses describe tool responses, not independent membership verification.
     """
@@ -55,7 +59,9 @@ async def leave_chats_bulk(
             return {"status": "rate_limited" if limited else "stopped",
                     "left_ids": left, "remaining_ids": ids[pos:], "stopped_at": chat_id,
                     "reason": reply if limited else "Non-success response; verify membership before resuming.",
-                    "rate_limit_source": source, "membership_verified": False}
+                    "rate_limit_source": source,
+                    "retry_after_seconds": _retry_after_seconds(reply, source),
+                    "membership_verified": False}
         left.append(chat_id)
     return {"status": "completed", "left_ids": left, "remaining_ids": [],
             "membership_verified": False}
@@ -72,6 +78,29 @@ def _rate_limit_source(reply: object) -> Optional[str]:
     if reply.startswith("Rate limit exceeded") or "Do NOT retry immediately" in reply:
         return "unspecified"
     return None
+
+
+def _retry_after_seconds(reply: object, source: Optional[str]) -> Optional[int]:
+    """Convert known runtime wait formats without understating rounded waits."""
+    if not isinstance(reply, str):
+        return None
+    if source == "local_floodgate":
+        pattern = r"^Rate limit exceeded \(FloodGate\): local pacing requires waiting ([0-9]{1,9}(?:\.[0-9])?) (seconds|minutes)\b"
+    elif source == "telegram_floodwait":
+        pattern = r"^(?:Rate limit exceeded \(FloodWait\)|FloodWait): Telegram requires waiting ([0-9]{1,9}) (seconds)\b"
+    else:
+        return None
+    match = re.match(pattern, reply)
+    if not match:
+        return None
+    value = Decimal(match[1])
+    if source == "local_floodgate":
+        # runtime.py rounds seconds to integers, minutes to one decimal place.
+        # Include the maximum rounding error and a one-second safety margin.
+        value = value * 60 + 4 if match[2] == "minutes" else value + 2
+    if value <= 0:
+        return None
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
 
 
 __all__ = ["leave_chats_bulk"]
