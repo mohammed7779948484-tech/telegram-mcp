@@ -11,13 +11,17 @@ from telegram_mcp.tools.groups import leave_chat
     destructiveHint=True, idempotentHint=False
 ))
 @with_account(readonly=False)
-@flood_category("channel_lifecycle")
+# This is an orchestration call, not a Telegram lifecycle RPC. Each call to
+# leave_chat still passes its original channel_lifecycle gate and breaker.
+@flood_category("default")
 async def leave_chats_bulk(
     chat_ids: List[int], account: Optional[str] = None, dry_run: bool = True
 ) -> dict:
     """Preview or leave explicit channel IDs sequentially using the existing guarded tool.
 
     Defaults to preview. Preview validates the request, not membership or ownership.
+    The batch wrapper uses the default orchestration budget; each leave_chat
+    still reserves its own channel_lifecycle slot.
     Stops on the first non-success or exception, including FloodGate/FloodWait.
     Resume only after the indicated cooldown with the returned remaining_ids.
     Never retry automatically, never unwrap leave_chat, never use direct Telegram RPC.
@@ -42,17 +46,32 @@ async def leave_chats_bulk(
         except Exception:
             return {"status": "stopped", "left_ids": left,
                     "remaining_ids": ids[pos:], "stopped_at": chat_id,
-                    "reason": "Operation raised an exception; verify membership before resuming."}
+                    "reason": "Operation raised an exception; verify membership before resuming.",
+                    "membership_verified": False}
         if not (isinstance(reply, str) and reply.startswith("Left channel/supergroup ")
                 and reply.endswith(f" (ID: {chat_id}).")):
-            limited = isinstance(reply, str) and ("flood" in reply.lower() or
-                       "rate limit" in reply.lower() or "Do NOT retry immediately" in reply)
+            source = _rate_limit_source(reply)
+            limited = source is not None
             return {"status": "rate_limited" if limited else "stopped",
                     "left_ids": left, "remaining_ids": ids[pos:], "stopped_at": chat_id,
-                    "reason": reply if limited else "Non-success response; verify membership before resuming."}
+                    "reason": reply if limited else "Non-success response; verify membership before resuming.",
+                    "rate_limit_source": source, "membership_verified": False}
         left.append(chat_id)
     return {"status": "completed", "left_ids": left, "remaining_ids": [],
             "membership_verified": False}
+
+
+def _rate_limit_source(reply: object) -> Optional[str]:
+    """Distinguish trusted error prefixes; never infer a flood from a chat title."""
+    if not isinstance(reply, str):
+        return None
+    if reply.startswith("Rate limit exceeded (FloodGate):"):
+        return "local_floodgate"
+    if reply.startswith(("Rate limit exceeded (FloodWait):", "FloodWait:")):
+        return "telegram_floodwait"
+    if reply.startswith("Rate limit exceeded") or "Do NOT retry immediately" in reply:
+        return "unspecified"
+    return None
 
 
 __all__ = ["leave_chats_bulk"]
