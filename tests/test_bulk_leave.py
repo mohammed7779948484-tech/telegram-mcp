@@ -14,7 +14,17 @@ modules["mcp.types"].ToolAnnotations = lambda **kwargs: kwargs
 rt = modules["telegram_mcp.runtime"]
 rt.mcp = types.SimpleNamespace(tool=lambda **kwargs: lambda f: f)
 rt.with_account = lambda **kwargs: lambda f: f
-rt.flood_category = lambda category: lambda f: f
+categories = {}
+
+
+def register_category(category):
+    def decorator(fn):
+        categories[fn.__name__] = category
+        return fn
+    return decorator
+
+
+rt.flood_category = register_category
 modules["telegram_mcp.tools.groups"].leave_chat = AsyncMock()
 previous = {k: sys.modules.get(k) for k in modules}
 sys.modules.update(modules)
@@ -75,6 +85,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["status"], "rate_limited")
         self.assertEqual(r["left_ids"], [A])
         self.assertEqual(r["remaining_ids"], [B, C])
+        self.assertEqual(r["rate_limit_source"], "local_floodgate")
+        self.assertFalse(r["membership_verified"])
         self.assertEqual(bulk.leave_chat.await_count, 2)
 
     async def test_telegram_floodwait(self):
@@ -83,6 +95,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ]
         r = await bulk.leave_chats_bulk([A, B], "default", False)
         self.assertEqual(r["status"], "rate_limited")
+        self.assertEqual(r["rate_limit_source"], "telegram_floodwait")
         self.assertEqual(bulk.leave_chat.await_count, 1)
 
     async def test_error_stops(self):
@@ -104,3 +117,69 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         r = await bulk.leave_chats_bulk([A, B], "default", False)
         self.assertEqual(r["left_ids"], [])
         self.assertEqual(r["status"], "stopped")
+
+
+    async def test_orchestrator_does_not_charge_lifecycle(self):
+        self.assertEqual(categories["leave_chats_bulk"], "default")
+        D = -1004567890123
+        slots = 3
+
+        async def guarded_leave(chat_id, account):
+            nonlocal slots
+            if slots == 0:
+                return "Rate limit exceeded (FloodGate): local pacing requires waiting 5 minutes."
+            slots -= 1
+            return success(chat_id, account)
+
+        bulk.leave_chat.side_effect = guarded_leave
+        preview = await bulk.leave_chats_bulk([A, B, C, D], account="default")
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual(slots, 3)
+        r = await bulk.leave_chats_bulk([A, B, C, D], account="default", dry_run=False)
+        self.assertEqual(r["left_ids"], [A, B, C])
+        self.assertEqual(r["remaining_ids"], [D])
+        self.assertEqual(r["rate_limit_source"], "local_floodgate")
+        self.assertEqual(slots, 0)
+        self.assertEqual(bulk.leave_chat.await_count, 4)
+
+    async def test_real_floodwait_prefix(self):
+        bulk.leave_chat.side_effect = [
+            "Rate limit exceeded (FloodWait): Telegram requires waiting 300 seconds."
+        ]
+        r = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
+        self.assertEqual(r["rate_limit_source"], "telegram_floodwait")
+        self.assertEqual(r["remaining_ids"], [A, B])
+        bulk.leave_chat.assert_awaited_once()
+
+    async def test_generic_deferral_is_not_attributed_to_telegram(self):
+        bulk.leave_chat.side_effect = ["Rate limit exceeded: Do NOT retry immediately."]
+        r = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
+        self.assertEqual(r["rate_limit_source"], "unspecified")
+        self.assertEqual(r["remaining_ids"], [A, B])
+        bulk.leave_chat.assert_awaited_once()
+
+    async def test_unrelated_flood_word_is_not_a_rate_limit(self):
+        bulk.leave_chat.side_effect = ["Error: flood channel unavailable"]
+        r = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
+        self.assertEqual(r["status"], "stopped")
+        self.assertIsNone(r["rate_limit_source"])
+
+    async def test_success_title_may_contain_flood(self):
+        bulk.leave_chat.side_effect = [f"Left channel/supergroup FloodGate (ID: {A})."]
+        r = await bulk.leave_chats_bulk([A], account="default", dry_run=False)
+        self.assertEqual(r["status"], "completed")
+        self.assertFalse(r["membership_verified"])
+
+    async def test_non_string_reply_stops(self):
+        bulk.leave_chat.side_effect = [{"unexpected": True}]
+        r = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
+        self.assertEqual(r["status"], "stopped")
+        self.assertEqual(r["remaining_ids"], [A, B])
+        self.assertFalse(r["membership_verified"])
+
+    async def test_maximum_preview_is_non_destructive(self):
+        ids = [A + i for i in range(120)]
+        r = await bulk.leave_chats_bulk(ids, account="default")
+        self.assertEqual(r["count"], 120)
+        self.assertEqual(r["remaining_ids"], ids)
+        bulk.leave_chat.assert_not_awaited()
