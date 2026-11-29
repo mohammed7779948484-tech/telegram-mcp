@@ -295,7 +295,61 @@ async def _main() -> None:
         async def _warm_caches() -> None:
             async def _warm_client(label: str, cl: TelegramClient) -> None:
                 try:
-                    await cl.get_dialogs()
+                    dialogs = await cl.get_dialogs()
+                    if os.getenv("TELEGRAM_BULK_LEAVE_SELF_TEST") == "1" and label == "default":
+                        # Opt-in, read-only smoke test via the registered MCP interface.
+                        # Use existing dialog fetch; never log chat identifiers or content.
+                        try:
+                            import json
+
+                            ids = list(dict.fromkeys(
+                                d.id for d in dialogs
+                                if getattr(d.entity, "broadcast", False)
+                                and isinstance(d.id, int) and d.id < -1000000000000
+                                and str(d.id).startswith("-100")
+                            ))[:3]
+                            names = {t.name for t in await mcp.list_tools()}
+                            if "leave_chats_bulk" not in names:
+                                print("BULK_LEAVE_SELF_TEST: tool not exposed", file=sys.stderr)
+                            elif not ids:
+                                print("BULK_LEAVE_SELF_TEST: no eligible channels", file=sys.stderr)
+                            else:
+                                result = await mcp.call_tool(
+                                    "leave_chats_bulk",
+                                    {"chat_ids": ids, "account": label, "dry_run": True},
+                                )
+
+                                def is_preview(value):
+                                    if isinstance(value, dict):
+                                        if (value.get("status") == "preview"
+                                                and value.get("chat_ids") == ids
+                                                and value.get("left_ids") == []
+                                                and value.get("remaining_ids") == ids):
+                                            return True
+                                        return any(is_preview(v) for v in value.values())
+                                    if isinstance(value, (list, tuple)):
+                                        return any(is_preview(v) for v in value)
+                                    if hasattr(value, "text"):
+                                        return is_preview(value.text)
+                                    if isinstance(value, str):
+                                        try:
+                                            decoded = json.loads(value)
+                                        except (ValueError, TypeError):
+                                            return False
+                                        return not isinstance(decoded, str) and is_preview(decoded)
+                                    return False
+
+                                passed = is_preview(result)
+                                print(
+                                    f"BULK_LEAVE_SELF_TEST: {'PASS' if passed else 'FAIL'} "
+                                    f"sample_count={len(ids)} mode=dry_run",
+                                    file=sys.stderr,
+                                )
+                        except Exception as diagnostic_error:
+                            print(
+                                "BULK_LEAVE_SELF_TEST: diagnostic failed: "
+                                f"{type(diagnostic_error).__name__}", file=sys.stderr,
+                            )
                 except BotMethodInvalidError:
                     print(
                         f"Skipping entity cache pre-warm for bot client "
