@@ -86,6 +86,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["left_ids"], [A])
         self.assertEqual(r["remaining_ids"], [B, C])
         self.assertEqual(r["rate_limit_source"], "local_floodgate")
+        self.assertEqual(r["retry_after_seconds"], 304)
         self.assertFalse(r["membership_verified"])
         self.assertEqual(bulk.leave_chat.await_count, 2)
 
@@ -96,6 +97,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         r = await bulk.leave_chats_bulk([A, B], "default", False)
         self.assertEqual(r["status"], "rate_limited")
         self.assertEqual(r["rate_limit_source"], "telegram_floodwait")
+        self.assertEqual(r["retry_after_seconds"], 60)
         self.assertEqual(bulk.leave_chat.await_count, 1)
 
     async def test_error_stops(self):
@@ -155,6 +157,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         bulk.leave_chat.side_effect = ["Rate limit exceeded: Do NOT retry immediately."]
         r = await bulk.leave_chats_bulk([A, B], account="default", dry_run=False)
         self.assertEqual(r["rate_limit_source"], "unspecified")
+        self.assertIsNone(r["retry_after_seconds"])
         self.assertEqual(r["remaining_ids"], [A, B])
         bulk.leave_chat.assert_awaited_once()
 
@@ -183,3 +186,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["count"], 120)
         self.assertEqual(r["remaining_ids"], ids)
         bulk.leave_chat.assert_not_awaited()
+
+
+    def test_retry_after_runtime_formats(self):
+        for wait, expected in (("5.1 minutes", 310), ("5.2 minutes", 316),
+                               ("89 seconds", 91), ("0 seconds", 2)):
+            reply = f"Rate limit exceeded (FloodGate): local pacing requires waiting {wait} before repeating leave_chat."
+            self.assertEqual(bulk._retry_after_seconds(reply, "local_floodgate"), expected)
+        reply = "Rate limit exceeded (FloodWait): Telegram requires waiting 600 seconds before repeating this operation."
+        self.assertEqual(bulk._retry_after_seconds(reply, "telegram_floodwait"), 600)
+
+    def test_unknown_and_invalid_waits_remain_unknown(self):
+        for reply, source in (
+            ("Rate limit exceeded (FloodWait): Telegram requires waiting an unknown duration", "telegram_floodwait"),
+            ("FloodWait: Telegram requires waiting 0 seconds", "telegram_floodwait"),
+            ("Rate limit exceeded (FloodGate): local pacing requires waiting -1 seconds", "local_floodgate"),
+            ("Rate limit exceeded: 1 seconds", "unspecified"),
+            (None, "local_floodgate"),
+        ):
+            self.assertIsNone(bulk._retry_after_seconds(reply, source))
