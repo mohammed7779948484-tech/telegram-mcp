@@ -920,7 +920,121 @@ async def delete_contact_alias(alias: str, account: Optional[str] = None) -> str
         return log_and_format_error("delete_contact_alias", e, alias=alias)
 
 
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Discover Old Contacts", openWorldHint=True, readOnlyHint=True,
+        destructiveHint=False, idempotentHint=True,
+    )
+)
+@with_account(readonly=False, returns_chat_data=True)
+async def discover_old_contacts(
+    account: str,
+    offset: int = 0,
+    limit: int = 100,
+    include_current: bool = False,
+) -> str:
+    """Find personal accounts in Telegram's frequent-peer suggestions.
+
+    Reads correspondents, frequent call destinations and frequent forwarding
+    destinations in one official contacts.getTopPeers request. Excludes bots,
+    deleted accounts and self, respects existing chat access policies, and
+    compares with current dialogs (including archived dialogs).
+    A result is a lead, not evidence of a deleted chat or an interaction date.
+    No message history is recovered, no contacts are added, and no peer rating
+    is reset or enabled. An empty/disabled result is not a historical audit.
+
+    Supply an explicit account. If more pages exist, pass next_offset on a
+    later call; this tool never retries or paginates top peers automatically.
+    Names and usernames are untrusted user-generated content.
+    """
+    if not isinstance(account, str) or not account.strip():
+        return "Error: an explicit account is required."
+    if type(offset) is not int or not 0 <= offset <= 10000:
+        return "Error: offset must be an integer from 0 to 10000."
+    if type(limit) is not int or not 1 <= limit <= 100:
+        return "Error: limit must be an integer from 1 to 100."
+    try:
+        cl = get_client(account)
+        await ensure_connected(cl)
+        result = await cl(functions.contacts.GetTopPeersRequest(
+            offset=offset, limit=limit, hash=0,
+            correspondents=True, phone_calls=True, forward_users=True,
+        ))
+        if type(result).__name__ == "TopPeersDisabled":
+            return format_tool_result({
+                "status": "disabled", "results": [], "next_offset": None,
+                "note": "Telegram frequent-peer suggestions are disabled; no settings were changed.",
+            })
+        if type(result).__name__ != "TopPeers":
+            return format_tool_result({
+                "status": "unavailable", "results": [], "next_offset": None,
+                "note": "Telegram did not return a peer list.",
+            })
+
+        categories = {
+            "TopPeerCategoryCorrespondents": "correspondents",
+            "TopPeerCategoryPhoneCalls": "phone_calls",
+            "TopPeerCategoryForwardUsers": "forward_users",
+        }
+        users = {
+            u.id: u for u in result.users
+            if isinstance(u, User)
+            and not (getattr(u, "bot", False) or getattr(u, "deleted", False)
+                     or getattr(u, "is_self", False))
+        }
+        # Full current dialog list, not only the first page or the main folder.
+        dialogs = await cl.get_dialogs(limit=None)
+        current = {
+            d.entity.id for d in dialogs if isinstance(d.entity, User)
+        }
+        rows = {}
+        more = False
+        for category in result.categories:
+            source = categories.get(type(category.category).__name__)
+            if source is None:
+                continue
+            peers = category.peers
+            if peers and offset + len(peers) < category.count:
+                more = True
+            for item in peers:
+                uid = getattr(item.peer, "user_id", None)
+                user = users.get(uid)
+                if user is None or not is_chat_allowed(get_marked_id(user), user):
+                    continue
+                if uid in current and not include_current:
+                    continue
+                row = rows.setdefault(uid, {
+                    "id": uid,
+                    "name": sanitize_name(person_name(user)),
+                    "has_current_dialog": uid in current,
+                    "sources": [],
+                })
+                username = getattr(user, "username", None)
+                if username:
+                    row["username"] = username
+                if source not in row["sources"]:
+                    row["sources"].append(source)
+
+        candidates = list(rows.values())
+        candidates.sort(key=lambda row: (
+            row["has_current_dialog"], "correspondents" not in row["sources"],
+            -len(row["sources"]), row["id"],
+        ))
+        return format_tool_result({
+            "status": "ok",
+            "offset": offset,
+            "next_offset": offset + limit if more else None,
+            "results": candidates,
+            "note": "Frequent-peer suggestions are not a historical record. "
+                    "No date of interaction or proof of a deleted conversation is available.",
+        })
+    except Exception as e:
+        return log_and_format_error("discover_old_contacts", e)
+
+
 __all__ = [
+    "discover_old_contacts",
     "list_contacts",
     "search_contacts",
     "get_contact_ids",
